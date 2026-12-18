@@ -43,7 +43,12 @@ const Live = require("./realtime");
 const { Gemini } = require("./gemini");
 const LocalVision = require("./local-vision");
 const MiniCPM = require("./minicpm");
-const { Vercel, CustomGateway, gatewayModels } = require("./vercel");
+const {
+  Vercel,
+  CustomGateway,
+  FreeLLMAPI,
+  gatewayModels,
+} = require("./vercel");
 const { DeepSeek, deepseekModels } = require("./deepseek");
 const {
   ready,
@@ -52,6 +57,7 @@ const {
   endpoint,
   usePackagedWhisper,
   WhisperUnavailable,
+  localSetup,
 } = require("./local-services");
 const { WhisperServer } = require("./whisper");
 const { Subscription, Server } = require("./codex");
@@ -460,6 +466,7 @@ const updates = new Updates({
     refreshSettings();
   },
 });
+
 let updateProgress = "";
 // What the bar mentions when it has nothing else to say, one at a time. That it
 // asks less since the update, that it keeps itself up to date, and then each
@@ -520,11 +527,12 @@ function tellNews() {
 async function checkForUpdates() {
   await updates.check();
 }
+
 function write(next) {
   fs.writeFileSync(configPath, JSON.stringify(next), { mode: 0o600 });
   config = next;
 }
-// The text of a setting's window never decides more than that setting.
+
 function change(name, value) {
   const next = setOption(config, name, value);
   if (name === "autoListen" && value && config.voice === false)
@@ -567,6 +575,7 @@ function settings() {
     customBaseUrl: config.customBaseUrl || "",
     // Who turns speech into text: this computer or the AI itself.
     hears: hearsDirectly() ? "ai" : "here",
+    freellmapiBaseUrl: config.freellmapiBaseUrl || "",
     language: languageCode(config.language),
     languages: languageCatalog(),
     preferences: config.preferences || "",
@@ -576,6 +585,7 @@ function settings() {
     // Only these desktops can name their buttons.
     controlNames: !driver.hypr && !driver.gnome,
     pointerMode: pointerMode(config.pointerMode),
+    micDevice: config.micDevice || "",
     speed: config.speed || "",
     shortcut,
     shortcutKeys: labels(shortcut),
@@ -1623,7 +1633,27 @@ function connect() {
   if (live) return live;
   const mode = provider();
   const key = apiKey();
-  if (slots[mode] && mode !== "custom" && !key)
+  if (mode === "vercel" && !key)
+    throw Error("Add your Vercel AI Gateway API key in Settings.");
+  if (mode === "openrouter" && !key)
+    throw Error("Add your OpenRouter API key in Settings.");
+  if (mode === "api" && !key)
+    throw Error(
+      "Add an OpenAI API key in Settings for voice and screen requests.",
+    );
+  if (mode === "freellmapi" && !key)
+    throw Error(
+      "Add your FreeLLMAPI API key in Settings or set FREELLMAPI_API_KEY.",
+    );
+  if (
+    slots[mode] &&
+    mode !== "custom" &&
+    mode !== "vercel" &&
+    mode !== "openrouter" &&
+    mode !== "api" &&
+    mode !== "freellmapi" &&
+    !key
+  )
     throw Error("Check your " + serviceName(mode) + " API key.");
   const Client = {
     chatgpt: Subscription,
@@ -1641,10 +1671,14 @@ function connect() {
     vercel: Vercel,
     deepseek: DeepSeek,
     custom: CustomGateway,
+    freellmapi: FreeLLMAPI,
   }[mode];
   let settled;
   function prepare() {
     handBack();
+    // ponytail: keep the bar visible while dictating so the user sees their
+    // input; skip parking. Add when clean voice screenshots outweigh visibility.
+    if (voice) return;
     if (!reviewing() && visibility.park()) {
       presence?.setToolTip(voice ? listeningTip() : tr("Opensky · Working"));
       settled = delay(55);
@@ -1657,6 +1691,9 @@ function connect() {
     model: modelSettings(config, providerEnv)[mode],
     ...(mode === "custom" ? { baseUrl: config.customBaseUrl } : {}),
     ...(mode === "here" ? { server: () => onDevice.start() } : {}),
+    ...(mode === "freellmapi" && config.freellmapiBaseUrl
+      ? { baseUrl: config.freellmapiBaseUrl }
+      : {}),
     speed: config.speed,
     selected: (model) => {
       chosen = model;
@@ -1730,11 +1767,19 @@ const links = {
     "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys&title=AI+Gateway+API+Keys",
   deepseek: "https://platform.deepseek.com/api_keys",
   trustedrouter: "https://trustedrouter.com/console/api-keys",
+  freellmapi: "https://github.com/tashfeenahmed/freellmapi",
   voiceGuide: "https://github.com/saadkamal/opensky/blob/main/docs/linux.md",
 };
 handle("getKey", (id) => {
   if (Object.hasOwn(links, id)) return shell.openExternal(links[id]);
 });
+ipcMain.handle("localModels", (_, id) => discover(id));
+ipcMain.handle("localSetup", () => localSetup());
+ipcMain.handle("localGuide", () =>
+  shell.openExternal(
+    "https://github.com/saadkamal/opensky/blob/main/docs/local.md",
+  ),
+);
 ipcMain.on("resize", (event, width, height) => {
   if (
     !bar ||
@@ -1754,6 +1799,27 @@ ipcMain.on("stop", (event, reason) => {
 });
 ipcMain.on("quit", (event) => {
   if (event.sender === bar?.webContents) app.quit();
+});
+ipcMain.on("resize", (event, width, height) => {
+  if (
+    !bar ||
+    bar.isDestroyed() ||
+    event.sender !== bar.webContents ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height)
+  )
+    return;
+  position({ width, height });
+});
+ipcMain.on("resize", (_, h) => {
+  if (bar.isDestroyed()) return;
+  // ponytail: settings no longer scroll internally; raise the cap so content fits.
+  const height = Math.max(82, Math.min(800, Math.ceil(h)));
+  const bounds = bar.getBounds();
+  const area = screen.getDisplayMatching(bounds).workArea;
+  const y = Math.max(area.y, Math.min(bounds.y, area.y + area.height - height));
+  if (bounds.height !== height || bounds.y !== y)
+    bar.setBounds({ ...bounds, y, width: 480, height });
 });
 ipcMain.on("hide", () => {
   stop();
@@ -2143,7 +2209,9 @@ if (relaunch) {
 else
   app.whenReady().then(() => {
     startedAtLogin = login.launchedAtLogin();
-    locale = language(app.getPreferredSystemLanguages()[0] || app.getLocale());
+    locale = languageCode(
+      app.getPreferredSystemLanguages()[0] || app.getLocale(),
+    );
     configPath = path.join(app.getPath("userData"), "preferences.json");
     if (driver.gnome) {
       const file = path.join(app.getPath("userData"), "gnome-session");
