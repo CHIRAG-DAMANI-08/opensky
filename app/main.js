@@ -1800,27 +1800,6 @@ ipcMain.on("stop", (event, reason) => {
 ipcMain.on("quit", (event) => {
   if (event.sender === bar?.webContents) app.quit();
 });
-ipcMain.on("resize", (event, width, height) => {
-  if (
-    !bar ||
-    bar.isDestroyed() ||
-    event.sender !== bar.webContents ||
-    !Number.isFinite(width) ||
-    !Number.isFinite(height)
-  )
-    return;
-  position({ width, height });
-});
-ipcMain.on("resize", (_, h) => {
-  if (bar.isDestroyed()) return;
-  // ponytail: settings no longer scroll internally; raise the cap so content fits.
-  const height = Math.max(82, Math.min(800, Math.ceil(h)));
-  const bounds = bar.getBounds();
-  const area = screen.getDisplayMatching(bounds).workArea;
-  const y = Math.max(area.y, Math.min(bounds.y, area.y + area.height - height));
-  if (bounds.height !== height || bounds.y !== y)
-    bar.setBounds({ ...bounds, y, width: 480, height });
-});
 ipcMain.on("hide", () => {
   stop();
   if (!bar.isDestroyed()) bar.hide();
